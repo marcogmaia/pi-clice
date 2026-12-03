@@ -1,7 +1,7 @@
 {
   "name": "pi-clice",
   "version": "0.1.0",
-  "description": "Compile-aware C and C++ navigation for Pi using Clice's persisted index",
+  "description": "Compile-aware C and C++ navigation and workspace lint for Pi using Clice",
   "keywords": ["pi-package", "clice", "cpp"],
   "files": ["src/extension.ts"],
   "pi": {

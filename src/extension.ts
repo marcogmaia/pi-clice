@@ -1,10 +1,9 @@
 /**
- * clice: C/C++ semantic queries from pi.
+ * clice: C/C++ semantic queries and lint from pi.
  *
- * Registers `clice_query` and `clice_impact`, backed by the clice CLI, which
- * answers from a persisted compile-accurate project index -- no language
- * server, no buffer sync. A `/clice` command prints binary, root and index
- * status.
+ * `clice_query` and `clice_impact` use the persisted project index;
+ * `clice_lint` checks the workspace's saved files. No language server is
+ * needed. A `/clice` command prints binary, root and index status.
  *
  * Install the package with `pi install <package path>`. The tools are active
  * by default in workspaces with a Clice config or compilation database.
@@ -14,6 +13,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -58,6 +58,11 @@ const kMaxChars = 24_000;
 const kMaxCodeChars = 20_000;
 const kMaxStdoutChars = 8 * 1024 * 1024;
 const kTimeoutMs = 120_000;
+const kLintTimeoutMs = 600_000;
+const kLintSnapshots = 3;
+const kLintPreviewNotes = 2;
+const kLintPreviewMessage = 320;
+const kLintPageReserve = 1_000;
 
 // -------------------------------------------------------------------- types
 
@@ -106,6 +111,7 @@ interface ProcessResult {
   code: number;
   stdout: string;
   stderr: string;
+  stdoutOverflow?: true;
 }
 
 // -------------------------------------------------------- binary resolution
@@ -226,12 +232,13 @@ function runProcess(
   args: string[],
   cwd: string,
   signal?: AbortSignal,
+  timeout = kTimeoutMs,
 ): Promise<ProcessResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, {
       cwd,
       signal,
-      timeout: kTimeoutMs,
+      timeout,
       windowsHide: true,
     });
     let stdout = "";
@@ -240,6 +247,7 @@ function runProcess(
     child.stdout?.setEncoding("utf8");
     child.stderr?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => {
+      if (clipped) return;
       if (stdout.length + chunk.length > kMaxStdoutChars) {
         clipped = true;
         return;
@@ -251,13 +259,13 @@ function runProcess(
     });
     child.on("error", reject);
     child.on("close", (code, exitSignal) => {
-      if (code === null) {
+      if (clipped) {
+        resolve({ code: -1, stdout: "", stderr: `clice output exceeded ${kMaxStdoutChars} characters`, stdoutOverflow: true });
+      } else if (code === null) {
         const reason = child.killed && !signal?.aborted
-          ? `timed out after ${kTimeoutMs / 1000} seconds`
+          ? `timed out after ${timeout / 1000} seconds`
           : `terminated (${exitSignal ?? "unknown signal"})`;
         resolve({ code: -1, stdout: "", stderr: `clice ${reason}` });
-      } else if (clipped) {
-        resolve({ code: -1, stdout: "", stderr: `clice output exceeded ${kMaxStdoutChars} characters` });
       } else {
         resolve({ code, stdout, stderr });
       }
@@ -320,9 +328,10 @@ async function safeRun(
   args: string[],
   cwd: string,
   signal?: AbortSignal,
+  timeout = kTimeoutMs,
 ): Promise<ProcessResult> {
   try {
-    return await runProcess(bin, args, cwd, signal);
+    return await runProcess(bin, args, cwd, signal, timeout);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { code: -1, stdout: "", stderr: `could not run clice: ${message}` };
@@ -805,6 +814,227 @@ async function executeRequest(cwd: string, request: ToolRequest, signal?: AbortS
   return renderRun(root, target, request, run);
 }
 
+interface LintNote {
+  file: string;
+  line: number;
+  column: number;
+  message: string;
+}
+
+interface LintFinding extends LintNote {
+  error: boolean;
+  check: string;
+  notes: LintNote[];
+  entry?: { file: string; index: number } | null;
+}
+
+interface LintReport {
+  completed: boolean;
+  interrupted: boolean;
+  checkedTus: number;
+  failedTus: number;
+  findings: LintFinding[];
+  error?: string | null;
+}
+
+interface LintRequest {
+  path?: string;
+  severity?: "all" | "error" | "warning";
+  includeExternal?: boolean;
+  scanId?: string;
+  finding?: number;
+  offset?: number;
+}
+
+interface LintSnapshot {
+  root: string;
+  outcome: Pick<ProcessResult, "code" | "stderr">;
+  report: LintReport;
+}
+
+function validLintNote(note: LintNote | null): boolean {
+  return !!note && typeof note.file === "string" && typeof note.message === "string" &&
+    Number.isSafeInteger(note.line) && Number.isSafeInteger(note.column);
+}
+
+function validLintFinding(item: LintFinding): boolean {
+  return validLintNote(item) && typeof item.error === "boolean" && typeof item.check === "string" &&
+    Array.isArray(item.notes) && item.notes.every(validLintNote) &&
+    (item.entry == null || (typeof item.entry.file === "string" && Number.isSafeInteger(item.entry.index)));
+}
+
+function parseLintReport(stdout: string): LintReport | undefined {
+  try {
+    const report = JSON.parse(stdout) as Partial<LintReport> | null;
+    if (report && typeof report.completed === "boolean" && typeof report.interrupted === "boolean" &&
+        Number.isSafeInteger(report.checkedTus) && Number.isSafeInteger(report.failedTus) &&
+        (report.error == null || typeof report.error === "string") &&
+        Array.isArray(report.findings) && report.findings.every(validLintFinding)) {
+      return report as LintReport;
+    }
+  } catch {
+    // A failed or older CLI may print no JSON at all.
+  }
+}
+
+function lintLocation(root: string, item: LintNote): string {
+  return item.file ? `${relativeToRoot(root, item.file)}:${item.line}:${item.column}` : "<no location>";
+}
+
+function lintPreview(message: string): string {
+  const text = message.trim().replace(/\s+/g, " ");
+  return text.length > kLintPreviewMessage ? `${text.slice(0, kLintPreviewMessage)}...` : text;
+}
+
+function renderLintFinding(root: string, item: LintFinding, full = false): string {
+  const severity = item.error ? "error" : "warning";
+  const check = item.check ? ` [${item.check}]` : "";
+  const entry = item.entry ? ` (entry ${item.entry.index} of ${relativeToRoot(root, item.entry.file)})` : "";
+  const message = full ? item.message : lintPreview(item.message);
+  const lines = [`${lintLocation(root, item)}: ${severity}: ${message}${check}${entry}`];
+  const notes = full ? item.notes : item.notes.slice(0, kLintPreviewNotes);
+  for (const note of notes) {
+    lines.push(`  ${lintLocation(root, note)}: note: ${full ? note.message : lintPreview(note.message)}`);
+  }
+  if (notes.length < item.notes.length) lines.push(`  ... ${item.notes.length - notes.length} more note(s)`);
+  return lines.join("\n");
+}
+
+function filterLint(root: string, findings: LintFinding[], request: LintRequest) {
+  const rawPath = request.path?.trim().replace(/^@/, "");
+  const fold = (value: string) => process.platform === "win32" ? value.toLowerCase() : value;
+  const prefix = rawPath ? fold(relativeToRoot(root, rawPath)) : ".";
+  let hiddenExternal = 0;
+  const matches = findings.filter((finding) => {
+    if (request.severity && request.severity !== "all" && finding.error !== (request.severity === "error")) {
+      return false;
+    }
+    const file = finding.file ? fold(relativeToRoot(root, finding.file)) : "";
+    if (prefix !== "." && file !== prefix && !file.startsWith(`${prefix}/`)) return false;
+    if (request.includeExternal === false && isExternalPath(root, finding.file)) {
+      hiddenExternal += 1;
+      return false;
+    }
+    return true;
+  });
+  return { matches, hiddenExternal };
+}
+
+function lintPage(root: string, findings: LintFinding[], offset: number, budget: number) {
+  const lines: string[] = [];
+  let used = 0;
+  for (const item of findings.slice(offset, offset + kMaxItems)) {
+    const line = `#${offset + lines.length + 1} ${renderLintFinding(root, item)}`;
+    if (lines.length && used + line.length + 1 > budget) break;
+    const preview = fitBody(line, budget);
+    lines.push(preview);
+    used += preview.length + 1;
+  }
+  const nextOffset = offset + lines.length;
+  return { lines, nextOffset: nextOffset < findings.length ? nextOffset : undefined };
+}
+
+function lintHeader(snapshot: LintSnapshot) {
+  const { report, outcome } = snapshot;
+  const incomplete = !report.completed || report.interrupted || (outcome.code !== 0 && outcome.code !== 1) ||
+    report.failedTus !== 0;
+  const errors = report.findings.filter((finding) => finding.error).length;
+  const warnings = report.findings.length - errors;
+  const lines = [`Clice lint${incomplete ? " incomplete" : ""}: ${errors} error(s), ${warnings} warning(s) workspace-wide ` +
+    `across ${report.checkedTus} checked translation unit(s); ${report.failedTus} failed.`];
+  if (incomplete) {
+    const reason = report.interrupted ? "interrupted" : report.error || outcome.stderr ||
+      (report.failedTus ? `${report.failedTus} translation unit(s) failed` : `exit ${outcome.code}`);
+    lines.push(`Partial report: ${shortText(reason, 500)}.`);
+  }
+  return { lines, incomplete, errors, warnings };
+}
+
+function lintDetail(root: string, matches: LintFinding[], finding: number, offset: number, budget: number) {
+  const body = `#${finding} ${renderLintFinding(root, matches[finding - 1], true)}`;
+  const end = Math.min(offset + budget, body.length);
+  const text = body.slice(offset, end) || `No diagnostic text at character offset ${offset}.`;
+  return { lines: [text], nextOffset: end < body.length ? end : undefined };
+}
+
+function renderLint(snapshot: LintSnapshot, scanId: string, request: LintRequest) {
+  const { root, report, outcome } = snapshot;
+  const { lines: header, incomplete, errors, warnings } = lintHeader(snapshot);
+  const { matches, hiddenExternal } = filterLint(root, report.findings, request);
+  const { offset = 0, finding, ...filters } = request;
+  if (finding !== undefined && finding > matches.length) return fail(`No finding #${finding} with these filters.`);
+  header.push(`Scan ID: ${scanId}. ${matches.length} matching finding(s).`);
+  if (hiddenExternal) header.push(`${hiddenExternal} external finding(s) hidden (not suppressed by Clice).`);
+  const budget = kMaxChars - header.join("\n").length - kLintPageReserve;
+  const page = finding === undefined ? lintPage(root, matches, offset, budget) :
+    lintDetail(root, matches, finding, offset, budget);
+  if (finding === undefined) {
+    if (page.lines.length) header.push(`Showing ${offset + 1}-${offset + page.lines.length} of ${matches.length} matching findings.`);
+    else if (matches.length) header.push(`No findings at offset ${offset}.`);
+    if (page.lines.length) header.push("For full notes, reuse this scanId and the same filters with finding set to its #number (omit offset).");
+  }
+  const next = page.nextOffset === undefined ? undefined : {
+    ...filters, scanId, ...(finding === undefined ? {} : { finding }), offset: page.nextOffset,
+  };
+  const footer = next ? [`More ${finding === undefined ? "findings" : "diagnostic text"}: reuse scanId ${scanId}, ` +
+    `the same filters${finding === undefined ? "" : " and finding"}, and offset ${next.offset}.`] : [];
+  return {
+    content: [{ type: "text" as const, text: [...header, ...page.lines, ...footer].join("\n") }],
+    details: { root, scanId, code: outcome.code, incomplete, errors, warnings, checkedTus: report.checkedTus,
+      failedTus: report.failedTus, hiddenExternal, matched: matches.length, next },
+    isError: incomplete,
+  };
+}
+
+function lintProcessFailure(result: ProcessResult) {
+  if (result.stdoutOverflow) {
+    return fail(`Clice lint report exceeded the ${kMaxStdoutChars.toLocaleString("en-US")}-character capture limit. ` +
+      "Display filters do not shrink the CLI report. Run `clice lint --json` to a file or narrow the project's lint scope.");
+  }
+  const reason = shortText(result.stderr || result.stdout, 500) || "no report";
+  const hint = /unknown|unrecognized|unexpected|unsupported/i.test(reason) && /lint|--json/i.test(reason)
+    ? " Check that the selected Clice binary supports `lint --json`." : "";
+  return fail(`Clice lint did not return a usable report (exit ${result.code}): ${reason}.${hint}`);
+}
+
+function lintRequestIssue(request: LintRequest): string | undefined {
+  if (request.offset !== undefined && (!Number.isSafeInteger(request.offset) || request.offset < 0)) {
+    return "offset must be a non-negative safe integer.";
+  }
+  if (request.finding !== undefined && (!Number.isSafeInteger(request.finding) || request.finding < 1)) {
+    return "finding must be a positive safe integer.";
+  }
+  if (!request.scanId && (request.finding !== undefined || (request.offset ?? 0) > 0)) {
+    return "Paging or opening a finding requires a scanId. Start a new scan without offset or finding.";
+  }
+}
+
+async function executeLint(cwd: string, request: LintRequest, snapshots: Map<string, LintSnapshot>, signal?: AbortSignal) {
+  if (signal?.aborted) return fail("Cancelled");
+  const issue = lintRequestIssue(request);
+  if (issue) return fail(issue);
+  const root = findWorkspaceRoot(cwd) ?? path.resolve(cwd);
+  if (request.scanId) {
+    const snapshot = snapshots.get(request.scanId);
+    if (!snapshot || snapshot.root !== root) return fail("Lint scan is not available in this workspace. Start a new scan without scanId.");
+    return renderLint(snapshot, request.scanId, request);
+  }
+  const bin = resolveBinary();
+  if (!bin) return fail(missingBinaryText());
+  const result = await safeRun(bin, ["lint", "--workspace", root, "--json"], root, signal, kLintTimeoutMs);
+  if (signal?.aborted) return fail("Cancelled");
+  const report = parseLintReport(result.stdout);
+  if (!report) return lintProcessFailure(result);
+  const scanId = randomUUID();
+  const snapshot = { root, report, outcome: { code: result.code, stderr: result.stderr } };
+  if (snapshots.size >= kLintSnapshots) {
+    const oldest = snapshots.keys().next();
+    if (!oldest.done) snapshots.delete(oldest.value);
+  }
+  snapshots.set(scanId, snapshot);
+  return renderLint(snapshot, scanId, request);
+}
+
 function describeIndex(stats: ProcessResult): string {
   const diagnostics = shortText(stats.stderr || stats.stdout, 500);
   if (stats.code !== 0) {
@@ -830,10 +1060,11 @@ function querySuggestions(question: string): string {
 }
 
 export default function (pi: ExtensionAPI) {
+  const lintSnapshots = new Map<string, LintSnapshot>();
   pi.on("session_start", (_event, ctx) => {
     if (findWorkspaceRoot(ctx.cwd)) return;
     const active = pi.getActiveTools();
-    const remaining = active.filter((name) => name !== "clice_query" && name !== "clice_impact");
+    const remaining = active.filter((name) => !["clice_query", "clice_impact", "clice_lint"].includes(name));
     if (remaining.length !== active.length) pi.setActiveTools(remaining);
   });
 
@@ -937,6 +1168,34 @@ export default function (pi: ExtensionAPI) {
 
     execute(_toolCallId, { kind, ...params }, signal, _onUpdate, ctx) {
       return executeRequest(ctx.cwd, { ...params, question: kind }, signal);
+    },
+  });
+
+  pi.registerTool({
+    name: "clice_lint",
+    label: "clice Lint",
+    description:
+      "Run Clice's workspace-wide clang-tidy checks on saved C/C++ files, or revisit a scan by ID. " +
+      "Reports compiler and lint errors, warnings and notes. Does not apply fixes or rebuild the index.",
+    promptSnippet: "Run workspace C/C++ lint: compiler errors, clang-tidy warnings and notes",
+    parameters: Type.Object({
+      path: Type.Optional(Type.String({
+        description: "Show findings in this file or directory (absolute or workspace-relative). The scan still covers the workspace.",
+      })),
+      severity: Type.Optional(enumField(["all", "error", "warning"] as const, "Filter findings (default all).")),
+      includeExternal: Type.Optional(Type.Boolean({
+        description: "Set false to hide findings located outside the workspace or in dependency/build paths; default true. This only filters display.",
+      })),
+      scanId: Type.Optional(Type.String({ description: "Reuse a prior scan without running Clice again. Omit for a fresh scan." })),
+      finding: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
+        description: "Open full diagnostic #number from this scan with the same filters (requires scanId).",
+      })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER,
+        description: "Resume a scan page at this finding offset, or at this character offset when opening one finding.",
+      })),
+    }, { additionalProperties: false }),
+    execute(_toolCallId, params, signal, _onUpdate, ctx) {
+      return executeLint(ctx.cwd, params, lintSnapshots, signal);
     },
   });
 

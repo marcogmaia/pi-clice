@@ -24,7 +24,7 @@ function register(t) {
   const tools = new Map();
   const commands = new Map();
   const events = new Map();
-  let active = ["read", "clice_query", "clice_impact"];
+  let active = ["read", "clice_query", "clice_impact", "clice_lint"];
   const originalBin = process.env.CLICE_BIN;
   process.env.CLICE_BIN = process.execPath;
   t.after(() => {
@@ -80,7 +80,7 @@ const stale = ["src/file with spaces.cpp"];
 
 test("active tools are kept in Clice workspaces and hidden elsewhere", (t) => {
   const api = register(t);
-  assert.deepEqual(api.start(path.join(api.root, "src")), ["read", "clice_query", "clice_impact"]);
+  assert.deepEqual(api.start(path.join(api.root, "src")), ["read", "clice_query", "clice_impact", "clice_lint"]);
   assert.deepEqual(api.start(api.outside), ["read"]);
   assert.equal(api.commands.has("clice"), true);
   assert.equal(api.calls.length, 0);
@@ -176,6 +176,158 @@ test("impact counts external paths without suggesting an unsupported flag", asyn
   const result = await api.call("clice_impact", { kind: "project-files" });
   assert.match(text(result), /1 outside the project/);
   assert.doesNotMatch(text(result), /out\/header\.h|includeExternal/);
+});
+
+function lintReport(findings, extra = {}) {
+  return { completed: true, interrupted: false, checkedTus: 3, failedTus: 0, findings, ...extra };
+}
+
+function finding(file, extra = {}) {
+  return { file, line: 7, column: 9, error: false, message: "use a const declaration", check: "misc-const-correctness", notes: [], ...extra };
+}
+
+test("lint renders compiler errors, warnings and notes without refreshing the index", async (t) => {
+  const api = register(t);
+  api.replies.push({ code: 1, body: lintReport([
+    finding(path.join(api.root, "src/file with spaces.cpp")),
+    finding("src/b.cpp", {
+      error: true, message: "redefinition", check: "clang-diagnostic-error",
+      notes: [{ file: "src/b.h", line: 2, column: 1, message: "previous definition is here" }],
+      entry: { file: "src/unit.cpp", index: 2 },
+    }),
+  ]) });
+  const result = await api.call("clice_lint", {});
+  assert.equal(result.isError, false);
+  assert.match(text(result), /1 error\(s\), 1 warning\(s\)/);
+  assert.match(text(result), /src\/file with spaces\.cpp:7:9: warning: .*\[misc-const-correctness\]/);
+  assert.match(text(result), /src\/b\.cpp:7:9: error: redefinition \[clang-diagnostic-error\] \(entry 2 of src\/unit\.cpp\)/);
+  assert.match(text(result), /src\/b\.h:2:1: note: previous definition is here/);
+  assert.deepEqual(api.calls.map(({ args }) => args), [["lint", "--workspace", api.root, "--json"]]);
+});
+
+test("lint filters by directory boundary and severity, and pages matching findings", async (t) => {
+  const api = register(t);
+  const body = lintReport([
+    ...Array.from({ length: 41 }, (_, i) => finding(`src/internal/finding-${i}.cpp`)),
+    finding("src/internal/error.cpp", { error: true }),
+    finding("src/internal-other/file.cpp"),
+  ]);
+  api.replies.push({ code: 1, body });
+  const filters = { path: "@src/internal/", severity: "warning" };
+  const first = await api.call("clice_lint", filters);
+  assert.equal(first.details.matched, 41);
+  assert.equal(first.details.next.offset, 40);
+  assert.doesNotMatch(text(first), /finding-40\.cpp|internal-other|error\.cpp/);
+  const next = await api.call("clice_lint", first.details.next);
+  assert.match(text(next), /Showing 41-41 of 41 matching findings/);
+  assert.match(text(next), /finding-40\.cpp/);
+  assert.equal(next.details.next, undefined);
+  const file = await api.call("clice_lint", {
+    scanId: first.details.scanId, path: path.join(api.root, "src/internal/error.cpp"), severity: "error",
+  });
+  assert.equal(file.details.matched, 1);
+  assert.equal(api.calls.length, 1);
+});
+
+test("lint retains only the last three scans and rejects an offset without a scan ID", async (t) => {
+  const api = register(t);
+  const scans = [];
+  for (let index = 0; index < 4; index += 1) {
+    api.replies.push({ code: 1, body: lintReport([finding(`src/scan${index}.cpp`)]) });
+    scans.push((await api.call("clice_lint", {})).details.scanId);
+  }
+  assert.match(text(await api.call("clice_lint", { scanId: scans[0] })), /scan is not available/);
+  assert.match(text(await api.call("clice_lint", { scanId: scans[1] })), /scan1\.cpp/);
+  assert.match(text(await api.call("clice_lint", { offset: 40 })), /requires a scanId/);
+  assert.equal(api.calls.length, 4);
+});
+
+test("lint can hide system and build locations without hiding local findings or scan failures", async (t) => {
+  const api = register(t);
+  const systemHeader = path.resolve(api.outside, "msvc/include/vector");
+  api.replies.push({ code: 2, body: lintReport([
+    finding(systemHeader, { error: true }),
+    finding("out/vcpkg_installed/include/library.h", { error: true }),
+    finding("src/local.cpp", { error: true, notes: [{ file: systemHeader, line: 2, column: 1, message: "header context" }] }),
+    finding(""),
+  ], { failedTus: 1 }) });
+  const local = await api.call("clice_lint", { includeExternal: false });
+  assert.equal(local.isError, true);
+  assert.equal(local.details.matched, 2);
+  assert.equal(local.details.hiddenExternal, 2);
+  assert.match(text(local), /2 external finding\(s\) hidden/);
+  assert.match(text(local), /translation unit\(s\) failed/);
+  assert.match(text(local), /src\/local\.cpp.*error/);
+  assert.match(text(local), /<no location>/);
+  assert.match(text(local), /include\/vector.*note: header context/);
+  assert.doesNotMatch(text(local), /library\.h|include\/vector:7:9: error/);
+  const all = await api.call("clice_lint", { scanId: local.details.scanId });
+  assert.equal(all.details.matched, 4);
+  assert.match(text(all), /include\/vector:7:9: error/);
+  assert.equal(api.calls.length, 1);
+});
+
+test("lint previews verbose findings and pages their full diagnostic without rescanning", async (t) => {
+  const api = register(t);
+  const notes = Array.from({ length: 60 }, (_, index) => ({
+    file: "src/note.h", line: index + 1, column: 1, message: `${"note ".repeat(100)}tail-${index}`,
+  }));
+  api.replies.push({ code: 1, body: lintReport([
+    finding("src/verbose.cpp", { notes }), finding("src/other.cpp"),
+  ]) });
+  const preview = await api.call("clice_lint", {});
+  assert.match(text(preview), /58 more note\(s\)/);
+  assert.match(text(preview), /#2 src\/other\.cpp/);
+  assert.doesNotMatch(text(preview), /tail-59/);
+  const detail = await api.call("clice_lint", { scanId: preview.details.scanId, finding: 1 });
+  assert.match(text(detail), /tail-0/);
+  assert.ok(detail.details.next.offset > 0);
+  const last = await api.call("clice_lint", detail.details.next);
+  assert.match(text(last), /tail-59/);
+  assert.equal(last.details.next, undefined);
+  assert.equal(api.calls.length, 1);
+});
+
+test("lint identifies stdout overflow without blaming CLI compatibility", async (t) => {
+  const api = register(t);
+  api.replies.push({ code: 1, body: "x".repeat(8 * 1024 * 1024 + 1) });
+  const result = await api.call("clice_lint", { includeExternal: false });
+  assert.equal(result.isError, true);
+  assert.match(text(result), /exceeded the 8,388,608-character capture limit/);
+  assert.doesNotMatch(text(result), /Check that the selected Clice binary/);
+});
+
+test("lint distinguishes clean reports, partial reports, and unusable CLI output", async (t) => {
+  const api = register(t);
+  api.replies.push(
+    { code: 0, body: lintReport([]) },
+    { code: 2, body: lintReport([finding("src/a.cpp")], { failedTus: 1 }), stderr: "worker failed" },
+    { code: 130, body: lintReport([], { completed: false, interrupted: true }) },
+    { code: 2, body: "", stderr: "unknown subcommand lint" },
+    { code: 0, body: lintReport([null]) },
+    { code: null, body: "", timedOut: true },
+  );
+  const clean = await api.call("clice_lint", {});
+  assert.equal(clean.isError, false);
+  assert.match(text(clean), /0 error\(s\), 0 warning\(s\)/);
+  const partial = await api.call("clice_lint", {});
+  assert.equal(partial.isError, true);
+  assert.match(text(partial), /Partial report: worker failed/);
+  assert.match(text(partial), /src\/a\.cpp/);
+  const interrupted = await api.call("clice_lint", {});
+  assert.equal(interrupted.isError, true);
+  assert.match(text(interrupted), /Partial report: interrupted/);
+  const unsupported = await api.call("clice_lint", {});
+  assert.equal(unsupported.isError, true);
+  assert.match(text(unsupported), /unknown subcommand lint.*supports `lint --json`/);
+  const malformed = await api.call("clice_lint", {});
+  assert.equal(malformed.isError, true);
+  assert.match(text(malformed), /did not return a usable report/);
+  const timeout = await api.call("clice_lint", {});
+  assert.equal(timeout.isError, true);
+  assert.match(text(timeout), /timed out after 600 seconds/);
+  assert.equal(text(await api.call("clice_lint", {}, AbortSignal.abort())), "Cancelled");
+  assert.equal(api.calls.length, 6);
 });
 
 test("/clice reports cache schema and shows diagnostics for unrecognized stats", async (t) => {
