@@ -23,6 +23,11 @@ jobs:
         with:
           node-version: 24
 
+      # src/diagnostic.ts imports vscode-languageserver-protocol at runtime.
+      # --legacy-peer-deps keeps the Pi/TypeBox peers out of this install.
+      - name: Install runtime dependencies
+        run: npm install --ignore-scripts --no-audit --no-fund --no-package-lock --legacy-peer-deps
+
       # The suite loads jiti and typebox from an installed Pi release. Build a
       # stand-in release instead of installing Pi itself.
       - name: Prepare Pi loader

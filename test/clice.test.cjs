@@ -33,7 +33,7 @@ function register(t) {
   const tools = new Map();
   const commands = new Map();
   const events = new Map();
-  let active = ["read", "clice_query", "clice_impact", "clice_lint", "clice_modularize"];
+  let active = ["read", "clice_query", "clice_impact", "clice_lint", "clice_diagnostic", "clice_modularize"];
   const originalBin = process.env.CLICE_BIN;
   process.env.CLICE_BIN = process.execPath;
   t.after(() => {
@@ -349,8 +349,8 @@ const stale = ["src/file with spaces.cpp"];
 
 test("active tools are kept in Clice workspaces and hidden elsewhere", (t) => {
   const api = register(t);
-  assert.deepEqual(api.start(path.join(api.root, "src")), ["read", "clice_query", "clice_impact", "clice_lint", "clice_modularize"]);
-  assert.deepEqual([...api.tools.keys()], ["clice_query", "clice_impact", "clice_lint", "clice_modularize"]);
+  assert.deepEqual(api.start(path.join(api.root, "src")), ["read", "clice_query", "clice_impact", "clice_lint", "clice_diagnostic", "clice_modularize"]);
+  assert.deepEqual([...api.tools.keys()], ["clice_query", "clice_impact", "clice_lint", "clice_diagnostic", "clice_modularize"]);
   assert.deepEqual(api.start(api.outside), ["read"]);
   assert.equal(api.commands.has("clice"), true);
   assert.equal(api.calls.length, 0);

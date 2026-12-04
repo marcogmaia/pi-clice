@@ -3,8 +3,10 @@
  *
  * `clice_query` and `clice_impact` use the persisted project index;
  * `clice_modularize` analyses that index; `clice_lint` checks the workspace's
- * saved files. No language server is needed. A `/clice` command prints binary,
- * root and index status.
+ * saved files in one batch. `clice_diagnostic` is the exception: it starts a
+ * short-lived `clice serve --mode pipe` language server and reports the editor
+ * diagnostics it returns for explicitly named saved files. A `/clice` command
+ * prints binary, root and index status.
  *
  * Install the package with `pi install <package path>`. The tools are active
  * by default in workspaces with a Clice config or compilation database.
@@ -18,6 +20,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DiagnosticError, formatDiagnosticReport, kDiagnosticMaxPaths, runDiagnostics } from "./diagnostic";
 
 // ---------------------------------------------------------------- constants
 
@@ -1796,7 +1799,7 @@ export default function (pi: ExtensionAPI) {
     if (findWorkspaceRoot(ctx.cwd)) return;
     const active = pi.getActiveTools();
     const remaining = active.filter((name) =>
-      !["clice_query", "clice_impact", "clice_lint", "clice_modularize"].includes(name));
+      !["clice_query", "clice_impact", "clice_lint", "clice_modularize", "clice_diagnostic"].includes(name));
     if (remaining.length !== active.length) pi.setActiveTools(remaining);
   });
 
@@ -1913,6 +1916,7 @@ export default function (pi: ExtensionAPI) {
     promptSnippet: "Run workspace C/C++ lint: compiler errors, clang-tidy warnings and notes",
     promptGuidelines: [
       "Start with {} for the whole workspace. path, severity and includeExternal only filter the display; they do not shrink the scan.",
+      "For fast feedback on specific saved files, use clice_diagnostic; the path here only filters a workspace-wide scan.",
       "After editing files, call again without scanId for a fresh scan; a scanId only replays an earlier report kept in memory.",
       "List pages show message and note previews: reuse scanId with the same filters and finding set to a #number for the full diagnostic.",
     ],
@@ -1936,6 +1940,56 @@ export default function (pi: ExtensionAPI) {
     }, { additionalProperties: false }),
     execute(_toolCallId, params, signal, _onUpdate, ctx) {
       return executeLint(ctx.cwd, params, lintSnapshots, signal);
+    },
+  });
+
+  pi.registerTool({
+    name: "clice_diagnostic",
+    label: "clice Diagnostic",
+    description:
+      "Check saved C/C++ files the way an editor does: start a short-lived Clice language server, " +
+      "open each named file, and request its compiler and clang-tidy diagnostics. " +
+      "No fixes or workspace lint. Clice may index in the background; a timeout or missing result is not a clean file.",
+    promptSnippet: "Fast per-file C/C++ editor diagnostics from saved files",
+    promptGuidelines: [
+      "Save the files first: clice_diagnostic reads current disk contents every call and never unsaved buffers.",
+      "Pass explicit workspace-relative or absolute paths to existing C/C++ sources, headers or module files; directories, globs and paths outside the workspace are rejected. At most 20 paths per call.",
+      "A timeout, cancellation or server failure is not a clean result: only an explicit `clean (0 diagnostics)` line means the file had no editor diagnostics.",
+      "Use clice_lint for a whole-workspace scan with its own check set. clice_diagnostic uses Clice's editor settings and does not fall back to batch lint.",
+    ],
+    parameters: Type.Object({
+      paths: Type.Array(
+        Type.String({ minLength: 1, maxLength: 4096, description: "Saved C/C++ file path (workspace-relative or absolute)." }),
+        {
+          minItems: 1,
+          maxItems: kDiagnosticMaxPaths,
+          description: "Saved C/C++ files to check. Duplicates collapse; every path must stay inside the workspace.",
+        },
+      ),
+    }, { additionalProperties: false }),
+    async execute(_toolCallId, { paths }, signal, _onUpdate, ctx) {
+      if (signal?.aborted) return fail("Cancelled");
+      const root = findWorkspaceRoot(ctx.cwd);
+      if (!root) return fail("clice_diagnostic needs a Clice workspace (clice.toml or compile_commands.json).");
+      const bin = resolveBinary();
+      if (!bin) return fail(missingBinaryText());
+      try {
+        const run = await runDiagnostics({ bin, root, paths, signal });
+        if (run.cancelled && run.files.every((file) => file.status === "cancelled")) {
+          return fail("Cancelled");
+        }
+        const report = formatDiagnosticReport(run);
+        return {
+          content: [{ type: "text" as const, text: report.text }],
+          details: report.details,
+          isError: report.isError,
+        };
+      } catch (error) {
+        if (signal?.aborted) return fail("Cancelled");
+        return fail(error instanceof DiagnosticError
+          ? error.message
+          : `clice_diagnostic failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
     },
   });
 

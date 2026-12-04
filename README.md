@@ -1,11 +1,12 @@
 # Pi Clice
 
-Use Clice's saved C/C++ index and run workspace lint in [Pi](https://pi.dev), without starting an editor or language server. The package does not bundle Clice or create indexes at startup.
+Use Clice's saved C/C++ index, run workspace lint, and check individual saved files with Clice's editor diagnostics in [Pi](https://pi.dev), without starting an editor. The index and lint tools never start a language server; `clice_diagnostic` starts one short-lived server per call. The package does not bundle Clice or create indexes at startup.
 
 ## Install
 
 ```powershell
-# From this checkout; omit --local to install for your user across projects.
+# From this checkout: Pi does not install dependencies for local paths.
+npm install --ignore-scripts --no-audit --no-fund --no-package-lock --legacy-peer-deps
 pi install .
 ```
 
@@ -18,6 +19,7 @@ Start Pi from the project, or run `/reload` in an open session. The tools are ac
 - `clice_query`: find symbols, definitions, references, callers and callees, implementations, type hierarchies, source bodies, file outlines, and source/header counterparts.
 - `clice_impact`: see direct and indirect dependents, traverse includes and includers, and list indexed project files.
 - `clice_lint`: run the configured clang-tidy checks and compiler diagnostics over C/C++ files on disk, and report errors, warnings, and attached notes. Findings outside the workspace are shown by default.
+- `clice_diagnostic`: check explicitly named saved C/C++ files with Clice's editor diagnostics. It starts one short-lived `clice serve --mode pipe` per call, requests a full diagnostic report for each file, and never fixes files or falls back to `clice lint`.
 - `clice_modularize`: survey module boundaries, compare hypothetical partitions, and identify obstacles to a mechanical rewrite.
 
 Examples of arguments you can ask Pi to use:
@@ -52,6 +54,20 @@ Module analysis defaults to `fresh: "off"`; `"auto"` behaves the same. After sou
 
 This tool does not generate modules, rewrite sources, or delete headers. `clice modularize` is a separate, destructive CLI command for a person to run after reviewing the obstacles.
 
+## Diagnostics
+
+`clice_diagnostic` gives per-file feedback without a batch lint scan. Pass one or more explicit paths to saved C/C++ sources, headers, or module files; up to 20 per call. Paths may be workspace-relative or absolute, and duplicates collapse. Directories, globs, and files outside the workspace are rejected rather than widened.
+
+```json
+{"paths":["src/controller.cpp"]}
+```
+
+- The current on-disk contents are read on every call. There are no unsaved buffers and nothing is cached between calls.
+- One fresh `clice serve --mode pipe` process opens the files and requests `textDocument/diagnostic` for each one. It needs a Clice build that advertises LSP pull diagnostics (verified with 1.0.0). The server may scan dependencies and update its index. If another Clice session owns the index, close that editor workspace or stop that session before retrying. Pi never stops the other session on your behalf.
+- Results are bounded and reported per file with source, code, location, message, and notes. Completed files are preserved when the rest of a call is partial.
+- The header says how many files are complete. A timeout, cancellation or server failure is never reported as clean. Only a full diagnostic response with no findings produces `clean (0 diagnostics)`; unsolicited pushes are ignored.
+- These are editor diagnostics, not the batch lint check set. The server follows editor settings, including `slow_clang_tidy_checks` and diagnostic suppressions; use `clice_lint` when you want the full workspace lint. This tool never falls back to `clice lint`.
+
 ## Lint
 
 `clice_lint` requires a Clice binary with `lint --json` and a compilation database, but not a saved index. It honors `.clang-tidy` and Clice's lint exclusions. It does not apply quick fixes, change the scan scope, or request an index rebuild.
@@ -66,8 +82,8 @@ This tool does not generate modules, rewrite sources, or delete headers. `clice 
 
 ## Subagents and development
 
-A subagent with a strict tool allowlist must include the Clice tools it needs (`clice_query`, `clice_impact`, `clice_lint`, or `clice_modularize`) and load this provider. Add `clice_lint` only for agents expected to run lint. Pi background subagents that inherit ambient extensions can use the user-installed package; a runner that disables those extensions needs its own explicit provider configuration. Keep document-only or narrower evidence reviews on their existing profiles.
+A subagent with a strict tool allowlist must include the Clice tools it needs (`clice_query`, `clice_impact`, `clice_lint`, `clice_diagnostic`, or `clice_modularize`) and load this provider. Add `clice_diagnostic` for per-file after-edit feedback and `clice_lint` only for agents expected to run a workspace scan. Pi background subagents that inherit ambient extensions can use the user-installed package; a runner that disables those extensions needs its own explicit provider configuration. Keep document-only or narrower evidence reviews on their existing profiles.
 
-Run `npm test` from this repository. The tests load the installed Pi SDK's jiti and TypeBox, then stub registration and CLI processes. Set `PI_INSTALL_ROOT` if Pi uses a release directory other than `~/.pi/agent/install`.
+Run `npm test` from this repository. First install the runtime dependency once: `npm install --ignore-scripts --no-audit --no-fund --no-package-lock --legacy-peer-deps`. The tests load the installed Pi SDK's jiti and TypeBox, then stub registration and CLI processes. `test/clice-diagnostic.test.cjs` drives `src/diagnostic.ts` against an in-process fake LSP server from `test/fixtures/clice-lsp.cjs`. Set `PI_INSTALL_ROOT` if Pi uses a release directory other than `~/.pi/agent/install`.
 
-One test runs against a real binary and is off by default: set `PI_CLICE_LIVE=1` to enable it locally. It resolves clice the same way the tools do (`CLICE_BIN`, then `PATH`, then an editor extension), writes a temporary workspace with one translation unit and a `.clang-tidy` check, and asserts the `lint --json` contract, including the finding it must produce. GitHub Actions sets `GITHUB_ACTIONS`, so `.github/workflows/test.yml` runs it on Ubuntu and Windows against Clice `1.0.0`; while enabled, a missing or unusable binary fails rather than skips.
+Two tests run against a real binary and are off by default: set `PI_CLICE_LIVE=1` to enable them locally. They resolve clice the same way the tools do (`CLICE_BIN`, then `PATH`, then an editor extension). One writes a temporary workspace with one translation unit and a `.clang-tidy` check, and asserts the `lint --json` contract, including the finding it must produce. The other checks a temporary file with a known compiler error and a clean file through `clice_diagnostic`, asserting the reported finding, the explicit clean result, and the absence of a lint fallback. GitHub Actions sets `GITHUB_ACTIONS`, so `.github/workflows/test.yml` runs both on Ubuntu and Windows against Clice `1.0.0`; while enabled, a missing or unusable binary fails rather than skips.

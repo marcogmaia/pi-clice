@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Compile-aware C and C++ navigation and workspace lint for Pi using Clice",
   "keywords": ["pi-package", "clice", "cpp"],
-  "files": ["src/extension.ts"],
+  "files": ["src/extension.ts", "src/diagnostic.ts"],
   "pi": {
     "extensions": ["./src/extension.ts"]
   },
@@ -11,7 +11,10 @@
     "@earendil-works/pi-coding-agent": "*",
     "typebox": "*"
   },
+  "dependencies": {
+    "vscode-languageserver-protocol": "3.18.7"
+  },
   "scripts": {
-    "test": "node --test test/clice.test.cjs"
+    "test": "node --test test/clice.test.cjs test/clice-diagnostic.test.cjs"
   }
 }
