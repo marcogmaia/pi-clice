@@ -1,0 +1,73 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # The suite loads jiti and typebox from an installed Pi release. Build a
+      # stand-in release instead of installing Pi itself.
+      - name: Prepare Pi loader
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'pi-install'
+          $release = Join-Path $root 'releases/ci'
+          New-Item -ItemType Directory -Force -Path $release | Out-Null
+          Set-Content -Path (Join-Path $root 'current-version') -Value 'ci'
+          npm install --prefix $release --no-save --no-audit --no-fund jiti@2.7.0 typebox@1.3.27
+          "PI_INSTALL_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      # The live test asserts against a real binary, so a missing or broken
+      # download fails here rather than turning the test into a skip.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/clice
+          key: clice-${{ runner.os }}-1.0.0
+
+      - name: Install clice
+        shell: pwsh
+        run: |
+          $version = '1.0.0'
+          $dir = Join-Path $env:RUNNER_TEMP 'clice'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $name = if ($IsWindows) { 'clice.exe' } else { 'clice' }
+          $bin = Get-ChildItem -Path $dir -Recurse -File -Filter $name -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $bin) {
+            $base = "https://github.com/clice-io/clice/releases/download/v$version"
+            if ($IsWindows) {
+              $pkg = Join-Path $dir 'clice.zip'
+              Invoke-WebRequest -Uri "$base/clice-$version.x86_64-w64-mingw32.zip" -OutFile $pkg
+              Expand-Archive -Path $pkg -DestinationPath $dir -Force
+              $bin = Get-ChildItem -Path $dir -Recurse -File -Filter $name | Select-Object -First 1
+            } else {
+              $pkg = Join-Path $dir 'clice.tar.gz'
+              Invoke-WebRequest -Uri "$base/clice-$version.x86_64-unknown-linux-gnu.tar.gz" -OutFile $pkg
+              tar -xzf $pkg -C $dir
+              $bin = Get-ChildItem -Path $dir -Recurse -File -Filter $name | Select-Object -First 1
+              if ($bin) { chmod +x $bin.FullName }
+            }
+          }
+          if (-not $bin) { throw 'clice binary not found in the release archive' }
+          "CLICE_BIN=$($bin.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          & $bin.FullName --version
+
+      - name: npm test
+        run: npm test

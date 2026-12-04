@@ -17,7 +17,7 @@ Start Pi from the project, or run `/reload` in an open session. The tools are ac
 
 - `clice_query`: find symbols, definitions, references, callers and callees, implementations, type hierarchies, source bodies, file outlines, and source/header counterparts.
 - `clice_impact`: see direct and indirect dependents, traverse includes and includers, and list indexed project files.
-- `clice_lint`: run the configured clang-tidy checks on saved files and report compiler and lint errors, warnings, and attached notes.
+- `clice_lint`: run the configured clang-tidy checks and compiler diagnostics over C/C++ files on disk, and report errors, warnings, and attached notes. Findings outside the workspace are shown by default.
 - `clice_modularize`: survey module boundaries, compare hypothetical partitions, and identify obstacles to a mechanical rewrite.
 
 Examples of arguments you can ask Pi to use:
@@ -54,15 +54,20 @@ This tool does not generate modules, rewrite sources, or delete headers. `clice 
 
 ## Lint
 
-`clice_lint` requires a Clice binary with `lint --json` and a compilation database, but not a saved index. It honors `.clang-tidy` and Clice's lint exclusions. It does not apply quick fixes or request an index rebuild.
+`clice_lint` requires a Clice binary with `lint --json` and a compilation database, but not a saved index. It honors `.clang-tidy` and Clice's lint exclusions. It does not apply quick fixes, change the scan scope, or request an index rebuild.
 
-- Start with `{}` for all findings, or `{"includeExternal":false}` to hide findings located in system/standard library headers outside the workspace and in dependency/build paths such as `out/` or `vcpkg_installed/`. This is a display filter: workspace totals and incomplete-scan status stay visible. It does not hide notes attached to a project finding or unlocated diagnostics. Clice's `[diagnostics].suppress` is editor-only and does not apply to CLI lint.
-- Filter by `path` (workspace-relative or absolute primary diagnostic location) and `severity`. A new scan still checks the whole workspace. Reuse its `scanId` to change filters or use the next `offset` with the same filters to page the same results without rescanning. Pi retains the three most recent reports in memory; omit `scanId` to check current files again.
-- List pages show short note previews. Pass the same `scanId` and filters with `finding` set to its displayed `#number` for the full diagnostic. Follow the returned offset if the diagnostic itself spans multiple pages.
-- Partial and failed scans are marked. Scans time out after 10 minutes, and JSON beyond 8,388,608 captured characters cannot be displayed through this tool. For larger reports, run `clice lint --json` directly and redirect it to a file.
+`path`, `severity`, and `includeExternal` are display filters: they change the rendered list, not the run. A new scan always covers the whole workspace.
+
+- Start with `{}`. The header counts errors and warnings across the whole report and says how many translation units were checked. Zero checked units, failed units, an interruption, or a non-clean exit mark the scan incomplete, and its counts are then a lower bound.
+- `{"includeExternal":false}` hides findings outside the workspace root and under `.clice/`, `.venv/`, `out/`, or `vcpkg_installed/`, and reports how many it hid. Those are the only path segments involved, so findings under other build or dependency directories still appear. Notes attached to a project finding and unlocated diagnostics are never hidden. Clice's `[diagnostics].suppress` is editor-only and does not apply to CLI lint.
+- Filter by `path` (workspace-relative or absolute primary diagnostic location; a leading `@` is ignored) and `severity`. Reuse the scan's `scanId` to change filters or page the same report with `offset`; only the three most recently created scans stay in memory for the session, and replaying one shows its original findings even after you edit files. Omit `scanId` to check current files again.
+- List pages are previews: messages are cut at 320 characters and only the first two notes appear. Pass the same `scanId` and filters with `finding` set to the displayed `#number` for the untruncated diagnostic, and follow the returned offset if that diagnostic spans pages. `#number` counts the findings matching the current filters.
+- Scans time out after 10 minutes, and a report beyond 8,388,608 captured characters is stopped and reported as too large for this tool. For a workspace that large, run `clice lint --workspace <root> --json > lint.json` and inspect the file.
 
 ## Subagents and development
 
 A subagent with a strict tool allowlist must include the Clice tools it needs (`clice_query`, `clice_impact`, `clice_lint`, or `clice_modularize`) and load this provider. Add `clice_lint` only for agents expected to run lint. Pi background subagents that inherit ambient extensions can use the user-installed package; a runner that disables those extensions needs its own explicit provider configuration. Keep document-only or narrower evidence reviews on their existing profiles.
 
 Run `npm test` from this repository. The tests load the installed Pi SDK's jiti and TypeBox, then stub registration and CLI processes. Set `PI_INSTALL_ROOT` if Pi uses a release directory other than `~/.pi/agent/install`.
+
+One test runs against a real binary and is off by default: set `PI_CLICE_LIVE=1` to enable it locally. It resolves clice the same way the tools do (`CLICE_BIN`, then `PATH`, then an editor extension), writes a temporary workspace with one translation unit and a `.clang-tidy` check, and asserts the `lint --json` contract, including the finding it must produce. GitHub Actions sets `GITHUB_ACTIONS`, so `.github/workflows/test.yml` runs it on Ubuntu and Windows against Clice `1.0.0`; while enabled, a missing or unusable binary fails rather than skips.

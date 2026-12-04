@@ -42,13 +42,19 @@ function register(t) {
   });
   t.mock.method(childProcess, "spawn", (bin, args, options) => {
     const existedAtSpawn = args.map((arg) => fs.existsSync(path.resolve(options.cwd, arg)));
-    calls.push({ bin, args, options, existedAtSpawn });
     const reply = replies.shift();
     assert.ok(reply, `unexpected spawn: ${args.join(" ")}`);
     if (reply.throwError) throw reply.throwError;
     const child = new EventEmitter();
     child.stdout = new PassThrough();
     child.stderr = new PassThrough();
+    child.killed = false;
+    child.killCalls = 0;
+    child.kill = () => {
+      child.killed = true;
+      child.killCalls += 1;
+    };
+    calls.push({ bin, args, options, existedAtSpawn, child });
     queueMicrotask(async () => {
       await reply.beforeClose?.(child);
       child.stdout.end(typeof reply.body === "string" ? reply.body : JSON.stringify(reply.body));
@@ -491,6 +497,34 @@ test("lint filters by directory boundary and severity, and pages matching findin
   });
   assert.equal(file.details.matched, 1);
   assert.equal(api.calls.length, 1);
+  const outOfRange = await api.call("clice_lint", { scanId: first.details.scanId, finding: 999 });
+  assert.match(text(outOfRange), /No finding #999/);
+});
+
+test("lint marks empty scans, mistyped paths, Windows timeouts and scan-wide external counts", async (t) => {
+  const api = register(t);
+  api.replies.push(
+    { code: 0, body: lintReport([], { checkedTus: 0 }) },
+    { code: 1, body: lintReport([finding("src/a.cpp")]) },
+    { code: 1, timedOut: true, body: "", stderr: "" },
+    { code: 1, body: lintReport([finding(path.resolve(api.outside, "sdk/vector")), finding("src/a.cpp", { error: true })]) },
+  );
+  const empty = await api.call("clice_lint", {});
+  assert.equal(empty.isError, true);
+  assert.match(text(empty), /no translation unit was checked/);
+  const mistyped = await api.call("clice_lint", { path: "src/missing.cpp" });
+  assert.equal(mistyped.details.matched, 0);
+  assert.match(text(mistyped), /No finding matches path src\/missing\.cpp/);
+  const timedOut = await api.call("clice_lint", {});
+  assert.match(text(timedOut), /timed out after 600 seconds/);
+  const counted = await api.call("clice_lint", { severity: "error", includeExternal: false });
+  assert.equal(counted.details.matched, 1);
+  assert.equal(counted.details.hiddenExternal, 1);
+  const severityOnly = await api.call("clice_lint", { scanId: mistyped.details.scanId, path: "src/a.cpp", severity: "error" });
+  assert.equal(severityOnly.details.matched, 0);
+  assert.match(text(severityOnly), /No finding matches these filters under src\/a\.cpp/);
+  assert.doesNotMatch(text(severityOnly), /missing\.cpp|spelling/);
+  assert.equal(api.calls.length, 4);
 });
 
 test("lint retains only the last three scans and rejects an offset without a scan ID", async (t) => {
@@ -500,7 +534,7 @@ test("lint retains only the last three scans and rejects an offset without a sca
     api.replies.push({ code: 1, body: lintReport([finding(`src/scan${index}.cpp`)]) });
     scans.push((await api.call("clice_lint", {})).details.scanId);
   }
-  assert.match(text(await api.call("clice_lint", { scanId: scans[0] })), /scan is not available/);
+  assert.match(text(await api.call("clice_lint", { scanId: scans[0] })), /expired or unknown/);
   assert.match(text(await api.call("clice_lint", { scanId: scans[1] })), /scan1\.cpp/);
   assert.match(text(await api.call("clice_lint", { offset: 40 })), /requires a scanId/);
   assert.equal(api.calls.length, 4);
@@ -559,6 +593,7 @@ test("lint identifies stdout overflow without blaming CLI compatibility", async 
   assert.equal(result.isError, true);
   assert.match(text(result), /exceeded the 8,388,608-character capture limit/);
   assert.doesNotMatch(text(result), /Check that the selected Clice binary/);
+  assert.equal(api.calls.at(-1).child.killCalls, 1, "the oversized run must be terminated, not read to completion");
 });
 
 test("lint distinguishes clean reports, partial reports, and unusable CLI output", async (t) => {
@@ -786,6 +821,71 @@ test("modularize distinguishes negative, exit 2, older CLI and unreadable output
   assert.equal(text(unreadable), `unreadable clice output: ${"x".repeat(300)}`);
   for (const result of [module, file, glob, index, older, empty, unreadable]) {
     assert.doesNotMatch(text(result), /refresh first|--fresh/);
+  }
+});
+
+// Live check against a real clice binary. Opt in with PI_CLICE_LIVE=1; GitHub
+// Actions runs it unconditionally. Everything else in this file stubs spawn.
+const liveClice = Boolean(process.env.GITHUB_ACTIONS) || process.env.PI_CLICE_LIVE === "1";
+
+test("live clice: the resolved binary versions itself and returns a lint report", async (t) => {
+  if (!liveClice) {
+    t.skip("live test: set PI_CLICE_LIVE=1 locally (GitHub Actions runs it automatically)");
+    return;
+  }
+  const bin = loadExtension().resolveBinary();
+  // Enabled means required: a missing or unusable binary fails the run, it does not skip.
+  assert.ok(bin, "no clice binary: set CLICE_BIN or put clice on PATH");
+  t.diagnostic(`clice: ${bin}`);
+  const version = childProcess.spawnSync(bin, ["--version"], { encoding: "utf8", timeout: 60_000, windowsHide: true });
+  assert.equal(version.error, undefined, `could not run ${bin}: ${version.error?.message}`);
+  assert.equal(version.status, 0, `clice --version failed: ${(version.stderr || version.stdout || "").trim()}`);
+  assert.match(version.stdout, /^clice version /);
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "pi-clice-live-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(workspace, "main.cpp"), "int main() { int unused = 0; return 0; }\n");
+  fs.writeFileSync(path.join(workspace, ".clang-tidy"), "Checks: 'misc-const-correctness'\n");
+  const command = process.platform === "win32"
+    ? "cl /nologo /c /EHsc /std:c++20 main.cpp"
+    : "clang++ -c -std=c++20 main.cpp";
+  fs.writeFileSync(path.join(workspace, "compile_commands.json"), JSON.stringify([{
+    directory: workspace, file: "main.cpp", command,
+  }]));
+  const lint = childProcess.spawnSync(bin, ["lint", "--workspace", workspace, "--json"], {
+    encoding: "utf8", timeout: 120_000, windowsHide: true,
+  });
+  assert.equal(lint.error, undefined, `could not run lint: ${lint.error?.message}`);
+  const output = `${lint.stdout}\n${lint.stderr}`;
+  assert.doesNotMatch(output, /unknown subcommand|unrecognized|unsupported/i,
+    `this clice predates \`lint --json\`: ${output.trim().slice(0, 500)}`);
+  let report;
+  try {
+    report = JSON.parse(lint.stdout);
+  } catch {
+    report = undefined;
+  }
+  assert.ok(report, `clice lint did not return JSON: ${output.trim().slice(0, 500)}`);
+  assert.equal(typeof report.completed, "boolean");
+  assert.equal(typeof report.interrupted, "boolean");
+  assert.ok(Number.isSafeInteger(report.checkedTus), `checkedTus: ${report.checkedTus}`);
+  assert.ok(Number.isSafeInteger(report.failedTus), `failedTus: ${report.failedTus}`);
+  assert.ok(Array.isArray(report.findings), "findings must be an array");
+  assert.equal(report.checkedTus + report.failedTus, 1, `expected the fixture's single translation unit: ${output.trim().slice(0, 500)}`);
+  assert.equal(report.failedTus, 0, `clice could not use the fixture database: ${report.error ?? output.trim().slice(0, 500)}`);
+  assert.equal(report.completed, true, `lint did not complete: ${report.error ?? output.trim().slice(0, 500)}`);
+  assert.equal(lint.status, report.exitCode, "the process exit code must match the report's exitCode");
+  assert.ok(report.findings.length >= 1, `the fixture's .clang-tidy check must fire: ${output.trim().slice(0, 500)}`);
+  const lintFinding = report.findings.find((item) => item.check === "misc-const-correctness");
+  assert.ok(lintFinding, `expected a misc-const-correctness finding: ${JSON.stringify(report.findings).slice(0, 500)}`);
+  assert.equal(lintFinding.error, false);
+  assert.match(lintFinding.file, /main\.cpp$/);
+  for (const item of report.findings) {
+    assert.equal(typeof item.file, "string");
+    assert.ok(Number.isSafeInteger(item.line) && Number.isSafeInteger(item.column));
+    assert.equal(typeof item.message, "string");
+    assert.equal(typeof item.error, "boolean");
+    assert.equal(typeof item.check, "string");
+    assert.ok(Array.isArray(item.notes));
   }
 });
 
